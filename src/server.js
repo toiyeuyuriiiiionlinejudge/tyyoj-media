@@ -1,17 +1,12 @@
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
+const dns = require('dns').promises;
+const net = require('net');
 const katex = require('katex');
 
-const PORT = process.env.PORT || 8081;
+const PORT = Number(process.env.PORT || 8081);
 const CAMO_KEY = process.env.CAMO_KEY || 'tyyoj-secret-camo-key';
-const UPLOAD_DIR = path.join('/home/nomoka/projects/tyyoj/tyyoj-backend/assets', 'uploads');
-
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-}
 
 function sendSanitizedError(res, statusCode, internalLog) {
   if (internalLog) {
@@ -44,6 +39,100 @@ function hexDecode(hexStr) {
   }
 }
 
+function constantTimeHexEq(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isForbiddenIpv4(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 127) return true; // Loopback 127.0.0.0/8
+  if (a === 10) return true; // RFC1918 10.0.0.0/8
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+  if (a === 169 && b === 254) return true; // Link-Local / Cloud Metadata 169.254.0.0/16
+  if (a === 0) return true; // Unspecified 0.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a >= 224) return true; // Multicast & Reserved 224.0.0.0/4+
+  return false;
+}
+
+function isForbiddenIp(rawIp) {
+  if (!rawIp || typeof rawIp !== 'string') return true;
+  let ip = rawIp.trim().toLowerCase();
+  if (ip.startsWith('[') && ip.endsWith(']')) {
+    ip = ip.slice(1, -1);
+  }
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+
+  const kind = net.isIP(ip);
+  if (kind === 4) return isForbiddenIpv4(ip);
+  if (kind === 6) {
+    if (ip === '::1' || ip === '::') return true;
+    if (ip.startsWith('::ffff:')) {
+      const mapped = ip.slice('::ffff:'.length);
+      if (net.isIP(mapped) === 4) return isForbiddenIpv4(mapped);
+    }
+    const firstSeg = parseInt(ip.split(':')[0] || '0', 16);
+    if ((firstSeg & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+    if ((firstSeg & 0xffc0) === 0xfe80) return true; // Link-Local fe80::/10
+    if ((firstSeg & 0xff00) === 0xff00) return true; // Multicast ff00::/8
+    return false;
+  }
+  return true;
+}
+
+async function resolveSafeRemoteUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (_) {
+    throw new Error('Invalid URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Disallowed protocol');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Embedded credentials disallowed');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new Error('Restricted hostname');
+  }
+
+  const strippedHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (net.isIP(strippedHost)) {
+    if (isForbiddenIp(strippedHost)) {
+      throw new Error('Restricted IP range');
+    }
+    return parsed;
+  }
+
+  const records = await dns.lookup(strippedHost, { all: true });
+  if (!records || records.length === 0) {
+    throw new Error('DNS resolution empty');
+  }
+  for (const rec of records) {
+    if (isForbiddenIp(rec.address)) {
+      throw new Error('Hostname resolved to restricted internal IP');
+    }
+  }
+  return parsed;
+}
+
 function generateSvgForTex(tex, displayMode = true) {
   try {
     const mathHtml = katex.renderToString(tex, {
@@ -60,30 +149,32 @@ function generateSvgForTex(tex, displayMode = true) {
   </foreignObject>
 </svg>`;
   } catch (e) {
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="40"><text x="10" y="25" fill="red">${e.message}</text></svg>`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="40"><text x="10" y="25" fill="red">Render error</text></svg>`;
   }
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = url.pathname;
+  try {
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = url.pathname;
 
   // 1. Health check
   if (pathname === '/health' || pathname === '/healthz') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
     return res.end(JSON.stringify({ status: 'ok', service: 'tyyoj-media', port: PORT }));
   }
 
   // 2. Math SVG Rendering: /api/media/math/svg or /math
   if (pathname === '/api/media/math/svg' || pathname === '/math') {
     const tex = url.searchParams.get('tex') || '';
-    if (!tex) {
-      return sendSanitizedError(res, 400, 'Missing tex parameter');
+    if (!tex || tex.length > 4096) {
+      return sendSanitizedError(res, 400, 'Invalid or missing tex parameter');
     }
 
     const svg = generateSvgForTex(tex);
     res.writeHead(200, {
       'Content-Type': 'image/svg+xml; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'public, max-age=86400',
     });
     return res.end(svg);
@@ -92,7 +183,15 @@ const server = http.createServer(async (req, res) => {
   // 3. TeX / TikZ Rendering endpoint: /api/media/tex/render
   if (pathname === '/api/media/tex/render') {
     let body = '';
-    req.on('data', chunk => { body += chunk; });
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > 65536) {
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
     req.on('end', () => {
       let tex = url.searchParams.get('tex') || '';
       if (!tex && body) {
@@ -111,6 +210,7 @@ const server = http.createServer(async (req, res) => {
       const svg = generateSvgForTex(tex, true);
       res.writeHead(200, {
         'Content-Type': 'image/svg+xml; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'public, max-age=86400',
       });
       return res.end(svg);
@@ -118,33 +218,53 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // 4. Camo Image Proxy: /camo/:digest/:hex_url or /camo/?url=...
+  // 4. Camo Image Proxy with SSRF Protection & Constant-Time HMAC Validation
   if (pathname.startsWith('/camo/')) {
-    const parts = pathname.slice('/camo/'.length).split('/');
+    const parts = pathname.slice('/camo/'.length).split('/').filter(Boolean);
     let targetUrl = null;
 
     if (parts.length >= 2 && parts[1]) {
+      const providedDigest = parts[0];
       targetUrl = hexDecode(parts[1]);
+      if (!targetUrl) {
+        return sendSanitizedError(res, 400, 'Invalid hex encoded camo URL');
+      }
+      const expectedDigest = crypto.createHmac('sha1', CAMO_KEY).update(targetUrl).digest('hex');
+      if (!constantTimeHexEq(providedDigest, expectedDigest)) {
+        return sendSanitizedError(res, 403, 'Invalid Camo HMAC signature');
+      }
     } else if (url.searchParams.has('url')) {
       targetUrl = url.searchParams.get('url');
     }
 
     if (!targetUrl || (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://'))) {
-      res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
-      return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="100%" height="100%" fill="#e11d48"/><text x="60" y="25" fill="#fff" text-anchor="middle" font-size="12">TYYOJ Camo</text></svg>');
+      return sendSanitizedError(res, 400, 'Missing or invalid Camo target URL');
+    }
+
+    let safeParsed;
+    try {
+      safeParsed = await resolveSafeRemoteUrl(targetUrl);
+    } catch (e) {
+      return sendSanitizedError(res, 403, `Blocked SSRF target in Camo: ${e.message}`);
     }
 
     try {
-      const client = targetUrl.startsWith('https:') ? https : http;
-      client.get(targetUrl, { timeout: 5000 }, (remoteRes) => {
-        const contentType = remoteRes.headers['content-type'] || 'image/jpeg';
+      const client = safeParsed.protocol === 'https:' ? https : http;
+      client.get(safeParsed.toString(), { timeout: 5000 }, (remoteRes) => {
+        if (remoteRes.statusCode >= 300 && remoteRes.statusCode < 400) {
+          remoteRes.resume();
+          return sendSanitizedError(res, 403, 'Camo upstream redirects blocked for SSRF safety');
+        }
+        const contentType = String(remoteRes.headers['content-type'] || 'application/octet-stream').toLowerCase();
+        const isSafeImg = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].some((m) => contentType.startsWith(m));
         res.writeHead(remoteRes.statusCode || 200, {
-          'Content-Type': contentType,
+          'Content-Type': isSafeImg ? contentType : 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
           'Cache-Control': 'public, max-age=604800',
         });
         remoteRes.pipe(res);
       }).on('error', () => {
-        res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
+        res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'X-Content-Type-Options': 'nosniff' });
         res.end('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="100%" height="100%" fill="#71717a"/><text x="60" y="25" fill="#fff" text-anchor="middle" font-size="12">Image Unavailable</text></svg>');
       });
     } catch (e) {
@@ -153,46 +273,18 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // 5. Authenticated Media Upload: /api/media/upload
+  // 5. Media Upload handled securely by tyyoj-backend
   if (pathname === '/api/media/upload' && req.method === 'POST') {
-    const authHeader = req.headers['authorization'] || '';
-    if (!authHeader.startsWith('Bearer tyyoj_') && !authHeader.startsWith('Token tyyoj_')) {
-      return sendSanitizedError(res, 401, 'Unauthorized media upload attempt');
-    }
-
-    const chunks = [];
-    req.on('data', chunk => chunks.push(chunk));
-    req.on('end', () => {
-      const buffer = Buffer.concat(chunks);
-      const rawName = String(req.headers['x-filename'] || '').toLowerCase();
-      const contentType = String(req.headers['content-type'] || '').toLowerCase();
-      const ext = (rawName.endsWith('.pdf') || contentType.includes('application/pdf'))
-        ? 'pdf'
-        : (rawName.endsWith('.jpg') || rawName.endsWith('.jpeg') || contentType.includes('image/jpeg'))
-          ? 'jpg'
-          : (rawName.endsWith('.webp') || contentType.includes('image/webp'))
-            ? 'webp'
-            : 'png';
-      const filename = `upload_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-      const filepath = path.join(UPLOAD_DIR, filename);
-
-      fs.writeFile(filepath, buffer, { mode: 0o644 }, (err) => {
-        if (err) {
-          return sendSanitizedError(res, 500, err.message);
-        }
-        res.writeHead(201, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          status: 'success',
-          url: `/media/uploads/${filename}`,
-          filename: filename,
-          bytes: buffer.length
-        }));
-      });
-    });
-    return;
+    return sendSanitizedError(res, 403, 'Direct media upload to internal camo/math service is disabled');
   }
 
-  return sendSanitizedError(res, 404, 'Endpoint not found');
+    return sendSanitizedError(res, 404, 'Endpoint not found');
+  } catch (err) {
+    if (!res.headersSent) {
+      return sendSanitizedError(res, 500, err && err.message ? err.message : 'Internal server error');
+    }
+    res.destroy();
+  }
 });
 
 if (require.main === module) {
