@@ -1,3 +1,11 @@
+/**
+ * @file TYYOJ Offline Math Rendering (KaTeX SVG) and SSRF-Hardened Camo Image Proxy.
+ *
+ * Serves math SVG endpoints (`/math`, `/api/media/math/svg`, `/api/media/tex/render`)
+ * completely offline using bundled KaTeX and proxies external images (`/camo/*`)
+ * with HMAC verification, DNS/IP private-range blocking, and redirect suppression.
+ */
+
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
@@ -8,6 +16,13 @@ const katex = require('katex');
 const PORT = Number(process.env.PORT || 8081);
 const CAMO_KEY = process.env.CAMO_KEY || 'tyyoj-secret-camo-key';
 
+/**
+ * Logs an internal failure detail to stderr and sends a generic user-facing JSON error.
+ *
+ * @param {import('http').ServerResponse} res - HTTP response stream.
+ * @param {number} statusCode - HTTP status code to transmit.
+ * @param {string} internalLog - Internal context logged server-side only.
+ */
 function sendSanitizedError(res, statusCode, internalLog) {
   if (internalLog) {
     console.error(`[Media Error ${statusCode}]`, internalLog);
@@ -31,14 +46,27 @@ function sendSanitizedError(res, statusCode, internalLog) {
   res.end(JSON.stringify({ error: msg }));
 }
 
+/**
+ * Decodes a hex-encoded URL slug used in HMAC-signed Camo proxy paths.
+ *
+ * @param {string} hexStr - Hexadecimal-encoded UTF-8 URL string.
+ * @returns {string | null} Decoded URL or `null` on invalid hex input.
+ */
 function hexDecode(hexStr) {
   try {
     return Buffer.from(hexStr, 'hex').toString('utf8');
-  } catch (e) {
+  } catch (_) {
     return null;
   }
 }
 
+/**
+ * Compares two hexadecimal HMAC digests in constant time (case-insensitive).
+ *
+ * @param {string} a - Supplied hex HMAC digest.
+ * @param {string} b - Expected hex HMAC digest.
+ * @returns {boolean} True when both inputs match cleanly.
+ */
 function constantTimeHexEq(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const bufA = Buffer.from(a.toLowerCase(), 'utf8');
@@ -47,6 +75,13 @@ function constantTimeHexEq(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+/**
+ * Returns `true` if a dotted-quad IPv4 string lies within loopback, RFC1918,
+ * link-local/metadata, CGNAT, unspecified, or multicast space.
+ *
+ * @param {string} ip - IPv4 address literal.
+ * @returns {boolean} Whether outbound requests to `ip` must be blocked.
+ */
 function isForbiddenIpv4(ip) {
   const parts = ip.split('.').map(Number);
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
@@ -62,6 +97,13 @@ function isForbiddenIpv4(ip) {
   return false;
 }
 
+/**
+ * Checks whether an IPv4, IPv6, or IPv4-mapped IPv6 address belongs to a
+ * restricted internal range for Camo SSRF mitigation.
+ *
+ * @param {string} rawIp - IP address literal (with optional brackets or zone index).
+ * @returns {boolean} True when the address is non-public or unparseable.
+ */
 function isForbiddenIp(rawIp) {
   if (!rawIp || typeof rawIp !== 'string') return true;
   let ip = rawIp.trim().toLowerCase();
@@ -88,6 +130,14 @@ function isForbiddenIp(rawIp) {
   return true;
 }
 
+/**
+ * Parses an external remote image URL and verifies via literal checks and DNS
+ * resolution that it targets only public `http:` or `https:` addresses.
+ *
+ * @param {string} rawUrl - Untrusted destination URL.
+ * @returns {Promise<URL>} Validated URL instance safe for outbound proxy fetch.
+ * @throws {Error} When scheme, credentials, hostname, or resolved DNS records fail SSRF checks.
+ */
 async function resolveSafeRemoteUrl(rawUrl) {
   let parsed;
   try {
@@ -133,6 +183,14 @@ async function resolveSafeRemoteUrl(rawUrl) {
   return parsed;
 }
 
+/**
+ * Renders a LaTeX math expression cleanly to an SVG `foreignObject` payload
+ * using the local offline KaTeX library.
+ *
+ * @param {string} tex - LaTeX mathematical formula source.
+ * @param {boolean} [displayMode=true] - Render in block display mode when true.
+ * @returns {string} Self-contained UTF-8 SVG document.
+ */
 function generateSvgForTex(tex, displayMode = true) {
   try {
     const mathHtml = katex.renderToString(tex, {
