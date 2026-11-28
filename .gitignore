@@ -2,8 +2,7 @@
 # ==========================================
 # MANDATORY AI IGNORE BLOCK
 # ==========================================
-AI_REQUIREMENTS.md
-AI_REQUIREMENTS.md.local
+AI_REQUIREMENTS.md*
 AI_NOTES.md
 AI_SCRATCH.md
 .ai/
@@ -51,6 +50,8 @@ Thumbs.db
 # SECRETS & ENVIRONMENT
 # ==========================================
 .env
+.env.local
+.env.production
 .env.*.local
 *.pem
 *.key
@@ -76,3 +77,7 @@ dist-ssr/
 .vite/
 *.tsbuildinfo
 
+
+# Local task ledger (never committed)
+TODO.md
+*.todo.md

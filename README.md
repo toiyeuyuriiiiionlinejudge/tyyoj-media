@@ -11,7 +11,7 @@ Offline mathematical formula renderer and HMAC-signed external image proxy for *
 - **SSRF-Hardened `/camo/<hmac>/<url>` Proxy**:
   - Verifies HMAC-SHA1 signatures in constant time (`crypto.timingSafeEqual`).
   - Performs DNS resolution pre-flight and blocks private RFC 1918 networks, loopback, link-local / cloud metadata (`169.254.169.254`), CGNAT, and unique-local IPv6 addresses.
-  - Disables automatic HTTP 3xx redirect following to prevent redirect-based SSRF bypasses.
+  - Streams upstream `http:` / `https:` responses directly via Node `http.get` / `https.get` (which do not follow HTTP redirects) and explicitly rejects `300–399` responses with `403` to prevent redirect-based SSRF bypasses.
 - **Health Endpoint**: `GET /health` exposes service state and `environment` (`TYYOJ_ENV`).
 
 ---

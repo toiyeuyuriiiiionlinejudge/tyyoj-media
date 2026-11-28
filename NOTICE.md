@@ -24,5 +24,5 @@ TYYOJ is a full-stack multi-repository rewrite and modern evolution of:
 - **Camo**: SSL image proxying and sanitization.
 - **Socket.IO**: Real-time bidirectional event streaming.
 - **Nginx**: High-performance unified reverse proxy routing.
-- **PostgreSQL, Redis / Valkey, RabbitMQ, Podman**: Core infrastructure and container runtime.
+- **PostgreSQL, Redis / Valkey, Podman**: Core infrastructure and container runtime.
 

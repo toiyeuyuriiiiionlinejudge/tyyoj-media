@@ -407,37 +407,59 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/media/tex/render') {
     let body = '';
     let size = 0;
-    req.on('data', chunk => {
+    let destroyed = false;
+    req.on('data', (chunk) => {
+      if (destroyed) return;
       size += chunk.length;
       if (size > 65536) {
+        destroyed = true;
+        if (!res.headersSent) {
+          sendSanitizedError(res, 400, 'TeX payload exceeds 64 KiB limit');
+        }
         req.destroy();
         return;
       }
-      body += chunk;
+      body += chunk.toString('utf8');
+    });
+    req.on('error', (err) => {
+      if (destroyed) return;
+      destroyed = true;
+      if (!res.headersSent) {
+        sendSanitizedError(res, 400, err && err.message ? err.message : 'Request stream error');
+      }
     });
     req.on('end', async () => {
-      let tex = url.searchParams.get('tex') || '';
-      if (!tex && body) {
-        try {
-          const parsed = JSON.parse(body);
-          tex = parsed.tex || parsed.code || '';
-        } catch (_) {
-          tex = body;
+      if (destroyed) return;
+      try {
+        let tex = url.searchParams.get('tex') || '';
+        if (!tex && body) {
+          try {
+            const parsed = JSON.parse(body);
+            tex = (parsed && (parsed.tex || parsed.code)) || '';
+          } catch (_) {
+            tex = body;
+          }
+        }
+
+        if (typeof tex !== 'string' || !tex || tex.length > 4096) {
+          return sendSanitizedError(res, 400, 'Invalid or missing TeX content');
+        }
+
+        const { svg, cacheStatus } = await getOrRenderSvg(tex, true);
+        if (!res.headersSent) {
+          res.writeHead(200, {
+            'Content-Type': 'image/svg+xml; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Cache': cacheStatus,
+            'Cache-Control': 'public, max-age=604800, immutable',
+          });
+          return res.end(svg);
+        }
+      } catch (err) {
+        if (!res.headersSent) {
+          return sendSanitizedError(res, 500, err && err.message ? err.message : 'TeX render failure');
         }
       }
-
-      if (!tex) {
-        return sendSanitizedError(res, 400, 'Missing TeX content');
-      }
-
-      const { svg, cacheStatus } = await getOrRenderSvg(tex, true);
-      res.writeHead(200, {
-        'Content-Type': 'image/svg+xml; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-        'X-Cache': cacheStatus,
-        'Cache-Control': 'public, max-age=604800, immutable',
-      });
-      return res.end(svg);
     });
     return;
   }

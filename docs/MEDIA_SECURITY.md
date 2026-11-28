@@ -10,4 +10,4 @@
 
 1. Validates HMAC-SHA1 signature against raw URL before network I/O.
 2. Resolves hostname via `dns.lookup({ all: true })` and verifies every returned IPv4/IPv6 address against private/loopback/reserved CIDR masks.
-3. Fetches with `redirect: 'manual'` (blocking open redirects into internal services) and enforces response size/MIME checks.
+3. Streams outbound `http:` / `https:` requests directly via Node `http.get` / `https.get` (without automatic redirect following), explicitly rejects any `3xx` (`300–399`) upstream response with `HTTP 403`, enforces an image MIME allowlist (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, falling back to `application/octet-stream`), and sets `X-Content-Type-Options: nosniff`.
