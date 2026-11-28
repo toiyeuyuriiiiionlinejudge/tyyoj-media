@@ -1,12 +1,36 @@
-# tyyoj-media
+# `tyyoj-media` — Offline KaTeX SVG Renderer & SSRF-Hardened Camo Proxy
 
-Part of **Toi Yêu Yuri Online Judge (TYYOJ / toiyeuyuriiiiionlinejudge)**.
+Offline mathematical formula renderer and HMAC-signed external image proxy for **Toi Yêu Yuri Online Judge (`TYYOJ`)**, running internally on `:8081` behind Nginx Port `7729` (`/api/media/` and `/camo/`).
 
-## Overview
-tyyoj-media provides core capabilities within the TYYOJ multi-repository architecture.
+---
 
-## Licensing & Credits
-Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
-Copyright (C) 2026 toiyeuyuriiiiionlinejudge (toiyeuyuriiiii & nmkdeveloper).
-Derived from VNOI Online Judge (VNOJ / VNOI-Admin) and DMOJ (DMOJ Contributors).
-See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for full notices and upstream credits.
+## 🧩 Capabilities (`src/server.js`)
+
+- **100% Offline KaTeX Math SVG**: Renders LaTeX formulas on `/math`, `/api/media/math/svg`, and `/api/media/tex/render` using locally installed `katex` — zero external API calls.
+- **Two-Tier Redis-First Math Cache**: Bounded in-memory LRU (`MATH_MEMORY_CACHE_MAX = 1024`) layered in front of a zero-dependency TCP RESP2 Redis client (`tyyoj:cache:math:v1:*`, 24h TTL).
+- **SSRF-Hardened `/camo/<hmac>/<url>` Proxy**:
+  - Verifies HMAC-SHA1 signatures in constant time (`crypto.timingSafeEqual`).
+  - Performs DNS resolution pre-flight and blocks private RFC 1918 networks, loopback, link-local / cloud metadata (`169.254.169.254`), CGNAT, and unique-local IPv6 addresses.
+  - Disables automatic HTTP 3xx redirect following to prevent redirect-based SSRF bypasses.
+- **Health Endpoint**: `GET /health` exposes service state and `environment` (`TYYOJ_ENV`).
+
+---
+
+## ⚙️ Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `8081` | Internal HTTP listener port |
+| `TYYOJ_ENV` | `development` | `development` \| `test` \| `production` |
+| `TYYOJ_REDIS_URL` / `REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis TCP URL for distributed math SVG caching (DB `1` in isolated test mode) |
+| `CAMO_KEY` | `tyyoj-secret-camo-key` | HMAC signing key matching `tyyoj-backend` |
+
+---
+
+## ✅ Verification
+
+```bash
+node --check src/server.js
+```
+
+See [Media Caching & Camo SSRF Defense](docs/MEDIA_SECURITY.md).

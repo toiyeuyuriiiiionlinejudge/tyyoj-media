@@ -15,6 +15,170 @@ const katex = require('katex');
 
 const PORT = Number(process.env.PORT || 8081);
 const CAMO_KEY = process.env.CAMO_KEY || 'tyyoj-secret-camo-key';
+const RAW_TYYOJ_ENV = String(process.env.TYYOJ_ENV || process.env.TYYOJ_ENVIRONMENT || 'development').trim().toLowerCase();
+const TYYOJ_ENV = ['production', 'test', 'development'].includes(RAW_TYYOJ_ENV)
+  ? RAW_TYYOJ_ENV
+  : RAW_TYYOJ_ENV === 'prod'
+    ? 'production'
+    : 'development';
+const REDIS_URL_RAW = process.env.TYYOJ_REDIS_URL || process.env.REDIS_URL || 'redis://127.0.0.1:6379/0';
+const MATH_MEMORY_CACHE_MAX = 1024;
+const MATH_CACHE_TTL_SECS = 86400;
+const mathMemoryCache = new Map();
+
+/**
+ * Parses `REDIS_URL_RAW` into TCP host, port, password, and DB index cleanly.
+ *
+ * @returns {{ host: string, port: number, password: string | null, db: number } | null} Parsed endpoint or null.
+ */
+function parseRedisConfig() {
+  try {
+    const parsed = new URL(REDIS_URL_RAW);
+    if (parsed.protocol !== 'redis:') return null;
+    const dbPart = parsed.pathname ? parsed.pathname.replace(/^\//, '') : '';
+    const db = /^\d+$/.test(dbPart) ? Number(dbPart) : 0;
+    return {
+      host: parsed.hostname || '127.0.0.1',
+      port: Number(parsed.port || 6379),
+      password: parsed.password ? decodeURIComponent(parsed.password) : null,
+      db,
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Encodes one Redis RESP2 command array buffer cleanly without external npm packages.
+ *
+ * @param {(string | number)[]} args - Command token arguments.
+ * @returns {Buffer} Encoded RESP2 packet.
+ */
+function encodeRespCommand(args) {
+  const parts = [`*${args.length}\r\n`];
+  for (const arg of args) {
+    const s = String(arg);
+    const len = Buffer.byteLength(s, 'utf8');
+    parts.push(`$${len}\r\n${s}\r\n`);
+  }
+  return Buffer.from(parts.join(''), 'utf8');
+}
+
+/**
+ * Issues a single fire-and-forget or request/response RESP2 command over a short-lived socket
+ * with a tight timeout so Redis glitches never stall SVG rendering.
+ *
+ * @param {(string | number)[]} args - Command and arguments (`['GET', key]` or `['SETEX', key, ttl, val]`).
+ * @returns {Promise<string | null>} Bulk/simple string payload on success or `null`.
+ */
+function redisCommand(args) {
+  const cfg = parseRedisConfig();
+  if (!cfg) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: cfg.host, port: cfg.port });
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    const preambleCount = (cfg.password ? 1 : 0) + (cfg.db > 0 ? 1 : 0);
+    let pendingResponses = preambleCount + 1;
+
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(val);
+    };
+
+    socket.setTimeout(350);
+    socket.on('timeout', () => finish(null));
+    socket.on('error', () => finish(null));
+
+    socket.on('connect', () => {
+      const chunks = [];
+      if (cfg.password) chunks.push(encodeRespCommand(['AUTH', cfg.password]));
+      if (cfg.db > 0) chunks.push(encodeRespCommand(['SELECT', cfg.db]));
+      chunks.push(encodeRespCommand(args));
+      socket.write(Buffer.concat(chunks));
+    });
+
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (pendingResponses > 0) {
+        const crlf = buf.indexOf('\r\n');
+        if (crlf === -1) return;
+        const prefix = buf[0];
+        if (prefix === 43 || prefix === 45 || prefix === 58) {
+          // '+', '-', ':' single-line response
+          const line = buf.slice(1, crlf).toString('utf8');
+          buf = buf.slice(crlf + 2);
+          pendingResponses -= 1;
+          if (prefix === 45 && pendingResponses === 0) return finish(null);
+          if (pendingResponses === 0) return finish(line);
+        } else if (prefix === 36) {
+          // '$' bulk string
+          const len = Number(buf.slice(1, crlf).toString('utf8'));
+          if (len === -1) {
+            buf = buf.slice(crlf + 2);
+            pendingResponses -= 1;
+            if (pendingResponses === 0) return finish(null);
+            continue;
+          }
+          if (Number.isNaN(len) || len < 0) return finish(null);
+          const totalNeeded = crlf + 2 + len + 2;
+          if (buf.length < totalNeeded) return;
+          const payload = buf.slice(crlf + 2, crlf + 2 + len).toString('utf8');
+          buf = buf.slice(totalNeeded);
+          pendingResponses -= 1;
+          if (pendingResponses === 0) return finish(payload);
+        } else {
+          return finish(null);
+        }
+      }
+    });
+  });
+}
+
+/**
+ * Fetches or generates a cached KaTeX SVG via L1 process LRU and L2 Redis (`tyyoj:cache:math:v1:*`).
+ *
+ * @param {string} tex - LaTeX mathematical expression.
+ * @param {boolean} [displayMode=true] - Block display mode toggle.
+ * @returns {Promise<{ svg: string, cacheStatus: string }>} Rendered SVG markup and cache hit tier.
+ */
+async function getOrRenderSvg(tex, displayMode = true) {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${displayMode ? '1' : '0'}:${tex}`)
+    .digest('hex');
+
+  const memHit = mathMemoryCache.get(hash);
+  if (typeof memHit === 'string') {
+    mathMemoryCache.delete(hash);
+    mathMemoryCache.set(hash, memHit);
+    return { svg: memHit, cacheStatus: 'HIT-MEM' };
+  }
+
+  const redisKey = `tyyoj:cache:math:v1:${hash}`;
+  const redisHit = await redisCommand(['GET', redisKey]);
+  if (typeof redisHit === 'string' && redisHit.includes('<svg')) {
+    if (mathMemoryCache.size >= MATH_MEMORY_CACHE_MAX) {
+      const oldest = mathMemoryCache.keys().next().value;
+      if (oldest) mathMemoryCache.delete(oldest);
+    }
+    mathMemoryCache.set(hash, redisHit);
+    return { svg: redisHit, cacheStatus: 'HIT-REDIS' };
+  }
+
+  const svg = generateSvgForTex(tex, displayMode);
+  if (mathMemoryCache.size >= MATH_MEMORY_CACHE_MAX) {
+    const oldest = mathMemoryCache.keys().next().value;
+    if (oldest) mathMemoryCache.delete(oldest);
+  }
+  mathMemoryCache.set(hash, svg);
+  // Populate Redis asynchronously without delaying the HTTP response.
+  void redisCommand(['SETEX', redisKey, MATH_CACHE_TTL_SECS, svg]);
+  return { svg, cacheStatus: 'MISS' };
+}
 
 /**
  * Logs an internal failure detail to stderr and sends a generic user-facing JSON error.
@@ -219,7 +383,7 @@ const server = http.createServer(async (req, res) => {
   // 1. Health check
   if (pathname === '/health' || pathname === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' });
-    return res.end(JSON.stringify({ status: 'ok', service: 'tyyoj-media', port: PORT }));
+    return res.end(JSON.stringify({ status: 'ok', service: 'tyyoj-media', port: PORT, environment: TYYOJ_ENV }));
   }
 
   // 2. Math SVG Rendering: /api/media/math/svg or /math
@@ -229,11 +393,12 @@ const server = http.createServer(async (req, res) => {
       return sendSanitizedError(res, 400, 'Invalid or missing tex parameter');
     }
 
-    const svg = generateSvgForTex(tex);
+    const { svg, cacheStatus } = await getOrRenderSvg(tex, true);
     res.writeHead(200, {
       'Content-Type': 'image/svg+xml; charset=utf-8',
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'public, max-age=86400',
+      'X-Cache': cacheStatus,
+      'Cache-Control': 'public, max-age=604800, immutable',
     });
     return res.end(svg);
   }
@@ -250,7 +415,7 @@ const server = http.createServer(async (req, res) => {
       }
       body += chunk;
     });
-    req.on('end', () => {
+    req.on('end', async () => {
       let tex = url.searchParams.get('tex') || '';
       if (!tex && body) {
         try {
@@ -265,11 +430,12 @@ const server = http.createServer(async (req, res) => {
         return sendSanitizedError(res, 400, 'Missing TeX content');
       }
 
-      const svg = generateSvgForTex(tex, true);
+      const { svg, cacheStatus } = await getOrRenderSvg(tex, true);
       res.writeHead(200, {
         'Content-Type': 'image/svg+xml; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'public, max-age=86400',
+        'X-Cache': cacheStatus,
+        'Cache-Control': 'public, max-age=604800, immutable',
       });
       return res.end(svg);
     });
