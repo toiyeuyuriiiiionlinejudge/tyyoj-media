@@ -196,6 +196,7 @@ function sendSanitizedError(res, statusCode, internalLog) {
     401: 'Please sign in to access this feature.',
     403: 'You do not have permission to perform this action.',
     404: 'The requested resource could not be found.',
+    413: 'Uploaded file exceeds the maximum allowed size.',
     422: 'Submitted data could not be processed. Please review your input.',
     429: 'Too many requests. Please wait a moment before trying again.',
     500: 'An unexpected server error occurred. Please try again later.',
@@ -375,6 +376,21 @@ function generateSvgForTex(tex, displayMode = true) {
   }
 }
 
+const { MAX_RAW_IMAGE_BYTES, compressToLosslessWebp } = require('./webp');
+
+function getInternalSecret() {
+  const configured = String(process.env.TYYOJ_INTERNAL_BROADCAST_SECRET || '').trim();
+  if (configured) return configured;
+  return TYYOJ_ENV === 'production' ? '' : 'tyyoj-internal-realtime-secret';
+}
+
+function constantTimeInternalAuth(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const ha = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return provided.length === expected.length && crypto.timingSafeEqual(ha, hb);
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -533,7 +549,97 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // 5. Media Upload handled securely by tyyoj-backend
+  // 5. Internal Lossless WebP Compression (restricted to authenticated tyyoj-backend)
+  if (pathname === '/internal/compress-webp' && req.method === 'POST') {
+    const providedKey = String(req.headers['x-tyyoj-internal-key'] || '');
+    const expectedKey = getInternalSecret();
+    if (!constantTimeInternalAuth(providedKey, expectedKey)) {
+      return sendSanitizedError(res, 403, 'Unauthorized internal WebP compression call');
+    }
+
+    const declaredLen = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_RAW_IMAGE_BYTES) {
+      return sendSanitizedError(res, 413, 'Raw image upload exceeds 20 MiB content-length limit');
+    }
+
+    const chunks = [];
+    let received = 0;
+    let aborted = false;
+
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      received += chunk.length;
+      if (received > MAX_RAW_IMAGE_BYTES) {
+        aborted = true;
+        if (!res.headersSent) {
+          sendSanitizedError(res, 413, 'Raw image upload stream exceeds 20 MiB limit');
+        }
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('error', (err) => {
+      if (aborted) return;
+      aborted = true;
+      if (!res.headersSent) {
+        sendSanitizedError(res, 400, err && err.message ? err.message : 'Upload stream error');
+      }
+    });
+
+    req.on('end', async () => {
+      if (aborted) return;
+      try {
+        const inputBuf = Buffer.concat(chunks);
+        const result = await compressToLosslessWebp(inputBuf);
+        if (res.headersSent) return;
+
+        if (url.searchParams.get('format') === 'json') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          return res.end(
+            JSON.stringify({
+              mime_type: result.mimeType,
+              original_size_bytes: result.originalSizeBytes,
+              size_bytes: result.sizeBytes,
+              width: result.width,
+              height: result.height,
+              is_animated: result.isAnimated,
+              has_lossless_vp8l: result.hasLosslessVp8l,
+              compression_saved_bytes: result.compressionSavedBytes,
+              webp_base64: result.webpBuffer.toString('base64'),
+            })
+          );
+        }
+
+        res.writeHead(200, {
+          'Content-Type': 'image/webp',
+          'Content-Length': String(result.webpBuffer.length),
+          'X-Content-Type-Options': 'nosniff',
+          'X-Media-Mime': result.mimeType,
+          'X-Media-Original-Size': String(result.originalSizeBytes),
+          'X-Media-Compressed-Size': String(result.sizeBytes),
+          'X-Media-Width': String(result.width),
+          'X-Media-Height': String(result.height),
+          'X-Media-Animated': result.isAnimated ? 'true' : 'false',
+          'X-Media-Lossless-Vp8l': result.hasLosslessVp8l ? 'true' : 'false',
+          'X-Media-Saved-Bytes': String(result.compressionSavedBytes),
+        });
+        return res.end(result.webpBuffer);
+      } catch (err) {
+        if (!res.headersSent) {
+          const statusCode = err && Number.isInteger(err.statusCode) ? err.statusCode : 422;
+          return sendSanitizedError(res, statusCode, err && err.message ? err.message : 'WebP compression failed');
+        }
+      }
+    });
+    return;
+  }
+
+  // 6. Media Upload handled securely by tyyoj-backend
   if (pathname === '/api/media/upload' && req.method === 'POST') {
     return sendSanitizedError(res, 403, 'Direct media upload to internal camo/math service is disabled');
   }
