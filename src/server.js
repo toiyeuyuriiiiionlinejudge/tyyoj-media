@@ -145,7 +145,7 @@ function redisCommand(args) {
 }
 
 /**
- * Fetches or generates a cached Math SVG via L1 process LRU and L2 Redis (`tyyoj:math:v2:*`).
+ * Fetches or generates a cached Math SVG via L1 process LRU and L2 Redis (`tyyoj:math:v3:*`).
  *
  * @param {string} tex - LaTeX mathematical expression.
  * @param {boolean} [displayMode=true] - Block display mode toggle.
@@ -167,7 +167,7 @@ async function getOrRenderSvg(tex, displayMode = true, requestedEngine) {
     return { svg: memHit.svg, engine: memHit.engine, cacheStatus: 'HIT-MEM' };
   }
 
-  const redisKey = `tyyoj:math:v2:${resolvedMode}:${displayMode ? '1' : '0'}:${hash}`;
+  const redisKey = `tyyoj:math:v3:${resolvedMode}:${displayMode ? '1' : '0'}:${hash}`;
   const redisHit = await redisCommand(['GET', redisKey]);
   if (typeof redisHit === 'string' && redisHit.includes('<svg')) {
     const inferredEngine = redisHit.includes('tyyoj-katex-svg') ? 'katex' : 'mathjax';
