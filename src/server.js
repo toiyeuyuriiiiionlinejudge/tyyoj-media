@@ -14,7 +14,7 @@ const net = require('net');
 const katex = require('katex');
 
 const PORT = Number(process.env.PORT || 8081);
-const CAMO_KEY = process.env.CAMO_KEY || 'tyyoj-secret-camo-key';
+const CAMO_KEY = process.env.CAMO_KEY || process.env.TYYOJ_CAMO_KEY || 'tyyoj-secret-camo-key';
 const RAW_TYYOJ_ENV = String(process.env.TYYOJ_ENV || process.env.TYYOJ_ENVIRONMENT || 'development').trim().toLowerCase();
 const TYYOJ_ENV = ['production', 'test', 'development'].includes(RAW_TYYOJ_ENV)
   ? RAW_TYYOJ_ENV
