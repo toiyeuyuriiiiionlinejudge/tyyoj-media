@@ -11,7 +11,13 @@ const https = require('https');
 const crypto = require('crypto');
 const dns = require('dns').promises;
 const net = require('net');
-const katex = require('katex');
+const {
+  MAX_TEX_LENGTH,
+  MathValidationError,
+  resolveServerMathEngine,
+  validateTexInput,
+  renderFormulaSvg,
+} = require('./mathRenderer');
 
 const PORT = Number(process.env.PORT || 8081);
 const CAMO_KEY = process.env.CAMO_KEY || process.env.TYYOJ_CAMO_KEY || 'tyyoj-secret-camo-key';
@@ -139,45 +145,50 @@ function redisCommand(args) {
 }
 
 /**
- * Fetches or generates a cached KaTeX SVG via L1 process LRU and L2 Redis (`tyyoj:cache:math:v1:*`).
+ * Fetches or generates a cached Math SVG via L1 process LRU and L2 Redis (`tyyoj:math:v2:*`).
  *
  * @param {string} tex - LaTeX mathematical expression.
  * @param {boolean} [displayMode=true] - Block display mode toggle.
- * @returns {Promise<{ svg: string, cacheStatus: string }>} Rendered SVG markup and cache hit tier.
+ * @param {string} [requestedEngine] - Optional `mathjax`, `katex`, or `auto`.
+ * @returns {Promise<{ svg: string, cacheStatus: string, engine: string }>} Rendered SVG, cache hit tier, and engine.
  */
-async function getOrRenderSvg(tex, displayMode = true) {
+async function getOrRenderSvg(tex, displayMode = true, requestedEngine) {
+  validateTexInput(tex);
+  const resolvedMode = resolveServerMathEngine(requestedEngine);
   const hash = crypto
     .createHash('sha256')
-    .update(`${displayMode ? '1' : '0'}:${tex}`)
+    .update(`${resolvedMode}:${displayMode ? '1' : '0'}:${tex}`)
     .digest('hex');
 
   const memHit = mathMemoryCache.get(hash);
-  if (typeof memHit === 'string') {
+  if (memHit && typeof memHit.svg === 'string') {
     mathMemoryCache.delete(hash);
     mathMemoryCache.set(hash, memHit);
-    return { svg: memHit, cacheStatus: 'HIT-MEM' };
+    return { svg: memHit.svg, engine: memHit.engine, cacheStatus: 'HIT-MEM' };
   }
 
-  const redisKey = `tyyoj:cache:math:v1:${hash}`;
+  const redisKey = `tyyoj:math:v2:${resolvedMode}:${displayMode ? '1' : '0'}:${hash}`;
   const redisHit = await redisCommand(['GET', redisKey]);
   if (typeof redisHit === 'string' && redisHit.includes('<svg')) {
+    const inferredEngine = redisHit.includes('tyyoj-katex-svg') ? 'katex' : 'mathjax';
+    const entry = { svg: redisHit, engine: inferredEngine };
     if (mathMemoryCache.size >= MATH_MEMORY_CACHE_MAX) {
       const oldest = mathMemoryCache.keys().next().value;
       if (oldest) mathMemoryCache.delete(oldest);
     }
-    mathMemoryCache.set(hash, redisHit);
-    return { svg: redisHit, cacheStatus: 'HIT-REDIS' };
+    mathMemoryCache.set(hash, entry);
+    return { svg: redisHit, engine: inferredEngine, cacheStatus: 'HIT-REDIS' };
   }
 
-  const svg = generateSvgForTex(tex, displayMode);
+  const rendered = renderFormulaSvg(tex, displayMode, resolvedMode);
   if (mathMemoryCache.size >= MATH_MEMORY_CACHE_MAX) {
     const oldest = mathMemoryCache.keys().next().value;
     if (oldest) mathMemoryCache.delete(oldest);
   }
-  mathMemoryCache.set(hash, svg);
+  mathMemoryCache.set(hash, rendered);
   // Populate Redis asynchronously without delaying the HTTP response.
-  void redisCommand(['SETEX', redisKey, MATH_CACHE_TTL_SECS, svg]);
-  return { svg, cacheStatus: 'MISS' };
+  void redisCommand(['SETEX', redisKey, MATH_CACHE_TTL_SECS, rendered.svg]);
+  return { svg: rendered.svg, engine: rendered.engine, cacheStatus: 'MISS' };
 }
 
 /**
@@ -348,34 +359,6 @@ async function resolveSafeRemoteUrl(rawUrl) {
   return parsed;
 }
 
-/**
- * Renders a LaTeX math expression cleanly to an SVG `foreignObject` payload
- * using the local offline KaTeX library.
- *
- * @param {string} tex - LaTeX mathematical formula source.
- * @param {boolean} [displayMode=true] - Render in block display mode when true.
- * @returns {string} Self-contained UTF-8 SVG document.
- */
-function generateSvgForTex(tex, displayMode = true) {
-  try {
-    const mathHtml = katex.renderToString(tex, {
-      throwOnError: false,
-      displayMode: displayMode,
-      output: 'htmlAndMathml',
-    });
-    return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" class="tyyoj-katex-svg" width="100%" height="100%">
-  <foreignObject width="100%" height="100%">
-    <div xmlns="http://www.w3.org/1999/xhtml" style="display:inline-block; font-family:sans-serif; color:currentColor;">
-      ${mathHtml}
-    </div>
-  </foreignObject>
-</svg>`;
-  } catch (e) {
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="40"><text x="10" y="25" fill="red">Render error</text></svg>`;
-  }
-}
-
 const { MAX_RAW_IMAGE_BYTES, compressToLosslessWebp } = require('./webp');
 
 function getInternalSecret() {
@@ -405,18 +388,34 @@ const server = http.createServer(async (req, res) => {
   // 2. Math SVG Rendering: /api/media/math/svg or /math
   if (pathname === '/api/media/math/svg' || pathname === '/math') {
     const tex = url.searchParams.get('tex') || '';
-    if (!tex || tex.length > 4096) {
+    const displayParam = url.searchParams.get('display');
+    const inlineParam = url.searchParams.get('inline');
+    const displayMode = !(
+      displayParam === '0' ||
+      displayParam === 'false' ||
+      inlineParam === '1' ||
+      inlineParam === 'true'
+    );
+    const engineParam = url.searchParams.get('engine');
+    if (!tex || tex.length > MAX_TEX_LENGTH) {
       return sendSanitizedError(res, 400, 'Invalid or missing tex parameter');
     }
 
-    const { svg, cacheStatus } = await getOrRenderSvg(tex, true);
-    res.writeHead(200, {
-      'Content-Type': 'image/svg+xml; charset=utf-8',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Cache': cacheStatus,
-      'Cache-Control': 'public, max-age=604800, immutable',
-    });
-    return res.end(svg);
+    try {
+      const { svg, cacheStatus, engine } = await getOrRenderSvg(tex, displayMode, engineParam);
+      res.writeHead(200, {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+        'X-Cache': cacheStatus,
+        'X-Math-Engine': engine,
+        'Cache-Control': 'public, max-age=604800, immutable',
+      });
+      return res.end(svg);
+    } catch (err) {
+      const code = err instanceof MathValidationError ? err.statusCode : 400;
+      return sendSanitizedError(res, code, err && err.message ? err.message : 'Invalid math input');
+    }
   }
 
   // 3. TeX / TikZ Rendering endpoint: /api/media/tex/render
@@ -448,32 +447,37 @@ const server = http.createServer(async (req, res) => {
       if (destroyed) return;
       try {
         let tex = url.searchParams.get('tex') || '';
+        let engineParam = url.searchParams.get('engine');
         if (!tex && body) {
           try {
             const parsed = JSON.parse(body);
             tex = (parsed && (parsed.tex || parsed.code)) || '';
+            if (!engineParam && parsed && parsed.engine) engineParam = String(parsed.engine);
           } catch (_) {
             tex = body;
           }
         }
 
-        if (typeof tex !== 'string' || !tex || tex.length > 4096) {
+        if (typeof tex !== 'string' || !tex || tex.length > MAX_TEX_LENGTH) {
           return sendSanitizedError(res, 400, 'Invalid or missing TeX content');
         }
 
-        const { svg, cacheStatus } = await getOrRenderSvg(tex, true);
+        const { svg, cacheStatus, engine } = await getOrRenderSvg(tex, true, engineParam);
         if (!res.headersSent) {
           res.writeHead(200, {
             'Content-Type': 'image/svg+xml; charset=utf-8',
             'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
             'X-Cache': cacheStatus,
+            'X-Math-Engine': engine,
             'Cache-Control': 'public, max-age=604800, immutable',
           });
           return res.end(svg);
         }
       } catch (err) {
         if (!res.headersSent) {
-          return sendSanitizedError(res, 500, err && err.message ? err.message : 'TeX render failure');
+          const code = err instanceof MathValidationError ? err.statusCode : 500;
+          return sendSanitizedError(res, code, err && err.message ? err.message : 'TeX render failure');
         }
       }
     });

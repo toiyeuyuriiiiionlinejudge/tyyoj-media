@@ -10,7 +10,8 @@
   "dependencies": {
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
-    "katex": "^0.19.1"
+    "katex": "^0.19.1",
+    "mathjax-full": "^3.2.1"
   },
   "license": "AGPL-3.0"
 }
