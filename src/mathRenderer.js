@@ -137,7 +137,11 @@ function renderMathJaxSvg(tex, displayMode = true) {
 
   let svg = svgMatch[0];
   if (!/\bcolor\s*:/.test(svg)) {
-    svg = svg.replace('<svg', '<svg style="color:currentColor;"');
+    if (/^<svg\b[^>]*\bstyle\s*=\s*"/i.test(svg)) {
+      svg = svg.replace(/^(<svg\b[^>]*\bstyle\s*=\s*")/i, '$1color:currentColor;');
+    } else {
+      svg = svg.replace('<svg', '<svg style="color:currentColor;"');
+    }
   }
   return sanitizeSvgMarkup(svg);
 }

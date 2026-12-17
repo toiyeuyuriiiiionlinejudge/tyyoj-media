@@ -20,6 +20,8 @@ test('renders standard, physics, mhchem, mathtools, cancel, and newcommand formu
     const svg = renderMathJaxSvg(tex, true);
     assert.ok(svg.startsWith('<svg'), `Expected <svg> for: ${tex}`);
     assert.ok(svg.includes('xmlns="http://www.w3.org/2000/svg"'));
+    const openTag = svg.match(/^<svg[^>]*>/i)?.[0] || '';
+    assert.equal((openTag.match(/\bstyle\s*=/gi) || []).length, 1, 'Root <svg> must have exactly one style attribute for valid XML');
     assert.ok(svg.includes('currentColor'));
     assert.ok(!/<script\b/i.test(svg));
     assert.ok(!/<foreignObject\b/i.test(svg));
