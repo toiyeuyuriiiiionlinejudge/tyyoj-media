@@ -23,6 +23,9 @@ test('renders standard, physics, mhchem, mathtools, cancel, and newcommand formu
     const openTag = svg.match(/^<svg[^>]*>/i)?.[0] || '';
     assert.equal((openTag.match(/\bstyle\s*=/gi) || []).length, 1, 'Root <svg> must have exactly one style attribute for valid XML');
     assert.ok(svg.includes('currentColor'));
+    assert.match(svg, /<path\b[^>]*\bd="[^"]+"/i, `Expected inline <path d="..."> geometry for: ${tex}`);
+    assert.ok(!/<use\b/i.test(svg), `Must not emit <use> elements for: ${tex}`);
+    assert.ok(!/<defs\b/i.test(svg), `Must not rely on <defs> ID cache for: ${tex}`);
     assert.ok(!/<script\b/i.test(svg));
     assert.ok(!/<foreignObject\b/i.test(svg));
     assert.ok(!/\son[a-z]+\s*=/i.test(svg));

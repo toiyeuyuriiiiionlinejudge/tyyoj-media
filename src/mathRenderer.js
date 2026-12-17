@@ -125,7 +125,8 @@ function renderMathJaxSvg(tex, displayMode = true) {
       t: ['\\texttt{#1}', 1],
     },
   });
-  const svgOutput = new SVG({ fontCache: 'local' });
+  // Inline glyph paths directly (fontCache: 'none') for cross-browser compatibility without <defs>/<use> collisions.
+  const svgOutput = new SVG({ fontCache: 'none' });
   const doc = mathjax.document('', { InputJax: texInput, OutputJax: svgOutput });
   const container = doc.convert(tex.trim(), { display: Boolean(displayMode) });
   const html = adaptor.outerHTML(container);
